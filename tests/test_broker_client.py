@@ -18,6 +18,7 @@ from t_tech.invest.exceptions import (  # type: ignore[attr-defined]
     AioRequestError,
     StatusCode,
 )
+from t_tech.invest.logging import Metadata
 from t_tech.invest.schemas import (
     CandleInterval,
     OrderDirection,
@@ -37,6 +38,7 @@ from zarabot.broker.client import (
     OrderNotFound,
     OrderRejected,
     PriceRejected,
+    StopOrderRejected,
     cancel_order,
     cancel_stop_order,
     get_candles,
@@ -2084,3 +2086,124 @@ async def test_get_operations_exposes_trade_ids(capture: _Capture) -> None:
     assert trade.trade_ids == ("T-1",)
     assert fee.trade_ids == ()
     assert fee.parent_operation_id == "op-1"
+
+
+# --- Pre-trade INVALID_ARGUMENT order and stop refusals (spec v1.99) ---
+
+
+async def test_post_market_order_invalid_argument_raises_order_rejected_with_reason(
+    capture: _Capture,
+) -> None:
+    """Measured 2026-11-27 on the live account (§2.1, v1.99): `30042` under
+    `confirm_margin_trade=False` arrives as gRPC `INVALID_ARGUMENT` with the
+    code in `details` and the text in `metadata.message`, not as
+    `EXECUTION_REPORT_STATUS_REJECTED`."""
+    root = RuntimeError("grpc call")
+    metadata = Metadata(
+        tracking_id="c3fded20a0cd3c3a1800b6f030e9507c",
+        ratelimit_limit="15, 15;w=1",
+        ratelimit_remaining=14,
+        ratelimit_reset=1,
+        message="Not enough assets for a margin trade",
+    )
+    failure = AioRequestError(StatusCode.INVALID_ARGUMENT, "30042", metadata)
+    failure.__cause__ = root
+    capture.fail = failure
+
+    for side in (Side.BUY, Side.SELL):
+        with pytest.raises(OrderRejected) as exc:
+            await post_market_order("key-30042", "BBG000000001", side, 1)
+        assert exc.value.reason == "30042: Not enough assets for a margin trade"
+        assert str(exc.value) == "30042: Not enough assets for a margin trade"
+        assert exc.value.__cause__ is failure
+        assert exc.value.__cause__.__cause__ is root
+    assert "post_market_order" not in broker_client._consecutive_failures
+
+
+async def test_post_stop_loss_invalid_argument_raises_stop_order_rejected_with_reason(
+    capture: _Capture,
+) -> None:
+    """`PostStopOrderResponse` carries neither a status nor a message field, so
+    `INVALID_ARGUMENT` is the only shape a live stop refusal takes (v1.99)."""
+    root = RuntimeError("grpc call")
+    metadata = Metadata(
+        tracking_id="9d3bd1ea9aea47cb314eff724163a27b",
+        ratelimit_limit="15, 15;w=1",
+        ratelimit_remaining=14,
+        ratelimit_reset=1,
+        message="Not enough assets for a margin trade",
+    )
+    failure = AioRequestError(StatusCode.INVALID_ARGUMENT, "30042", metadata)
+    failure.__cause__ = root
+    capture.fail = failure
+
+    with pytest.raises(StopOrderRejected) as exc:
+        await post_stop_loss("sk-30042", "BBG000000001", 1, Decimal("95"))
+    assert exc.value.reason == "30042: Not enough assets for a margin trade"
+    assert str(exc.value) == "30042: Not enough assets for a margin trade"
+    assert exc.value.__cause__ is failure
+    assert exc.value.__cause__.__cause__ is root
+    assert "post_stop_loss" not in broker_client._consecutive_failures
+
+
+async def test_duplicate_key_30057_propagates_on_order_and_stop_submission(
+    capture: _Capture,
+) -> None:
+    """`30057` means an order under that key already exists at the broker
+    (§2.1); translating it to `OrderRejected` / `StopOrderRejected` would let
+    the caller settle a potentially filled order as `REJECTED` with zero lots
+    and hide a rule-5 resubmission defect (v1.99)."""
+    for details in ("30057", "30057: The order is a duplicate"):
+        root = RuntimeError("grpc duplicate")
+        metadata = Metadata(
+            tracking_id="dup-1",
+            ratelimit_limit="15, 15;w=1",
+            ratelimit_remaining=14,
+            ratelimit_reset=1,
+            message="The order is a duplicate",
+        )
+        failure = AioRequestError(StatusCode.INVALID_ARGUMENT, details, metadata)
+        failure.__cause__ = root
+        capture.fail = failure
+
+        with pytest.raises(AioRequestError) as order_exc:
+            await post_market_order("key-dup", "BBG000000001", Side.BUY, 1)
+        assert order_exc.value is failure
+        assert order_exc.value.__cause__ is root
+
+        with pytest.raises(AioRequestError) as stop_exc:
+            await post_stop_loss("sk-dup", "BBG000000001", 1, Decimal("95"))
+        assert stop_exc.value is failure
+        assert stop_exc.value.__cause__ is root
+
+
+async def test_invalid_argument_rejection_redacts_token_and_handles_sparse_fields(
+    capture: _Capture,
+) -> None:
+    """Secret redaction and fallback reason formatting across metadata shapes."""
+    capture.fail = AioRequestError(
+        StatusCode.INVALID_ARGUMENT,
+        f"30042 {TOKEN}",
+        {"message": f"margin {TOKEN} refused"},
+    )
+    with pytest.raises(OrderRejected) as order_exc:
+        await post_market_order("key-r1", "BBG000000001", Side.BUY, 1)
+    assert TOKEN not in order_exc.value.reason
+    assert TOKEN not in str(order_exc.value)
+    assert "30042" in order_exc.value.reason
+    assert "margin" in order_exc.value.reason
+
+    capture.fail = AioRequestError(
+        StatusCode.INVALID_ARGUMENT,
+        TOKEN,
+        SimpleNamespace(message=TOKEN),
+    )
+    with pytest.raises(StopOrderRejected) as stop_exc:
+        await post_stop_loss("sk-r1", "BBG000000001", 1, Decimal("95"))
+    assert TOKEN not in stop_exc.value.reason
+    assert stop_exc.value.reason == "rejected"
+
+    capture.fail = AioRequestError(StatusCode.INVALID_ARGUMENT, "30034", None)
+    with pytest.raises(OrderRejected) as code_only:
+        await post_market_order("key-r2", "BBG000000001", Side.BUY, 1)
+    assert code_only.value.reason == "30034"
