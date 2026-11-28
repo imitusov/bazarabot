@@ -345,9 +345,14 @@ touching the filesystem to stat `ML_MODEL_PATH` — on the latency-critical path
 
 **Errors are typed by what they are, not by where they were caught.** Only a
 transport failure becomes `BrokerUnavailable`; a `RESOURCE_EXHAUSTED` becomes
-`BrokerRateLimited`; `NOT_FOUND` becomes the caller's not-found type. **Every
-other gRPC status — `INVALID_ARGUMENT` foremost — and every non-SDK exception
-propagates as itself**, with its cause preserved via `raise ... from exc`.
+`BrokerRateLimited`; `NOT_FOUND` becomes the caller's not-found type. **On every
+read, query and cancel call, every other gRPC status — `INVALID_ARGUMENT`
+foremost — and every non-SDK exception propagates as itself**, with its cause
+preserved via `raise ... from exc`. **On `post_market_order` and
+`post_stop_loss`, `INVALID_ARGUMENT` other than duplicate-key `30057` is a
+pre-trade broker refusal and becomes `OrderRejected` / `StopOrderRejected`
+(`from exc`, v1.99)**; `30057` and every non-SDK exception still propagate as
+themselves.
 
 Converting everything into `BrokerUnavailable` is what hid #39 for the whole life
 of the deployment: a malformed request was retried forever as though it were
@@ -355,9 +360,17 @@ weather, the alert said the broker could not be reached, and the only place the
 words `INVALID_ARGUMENT` appeared was the SDK's own log line. A programming error
 must not wear an outage's costume — the caller's retry-with-backoff is correct
 for an outage and useless for a bug, and the difference between them is exactly
-what the type is for (#23). `from None` is forbidden: it discards the traceback
-that names the real fault. Token redaction already prevents secret leakage, and
-that is what makes preserving the cause safe.
+what the type is for (#23). On order and stop submission, however, the broker
+reports pre-trade refusals (`30042` *"Not enough assets for a margin trade"*
+under `confirm_margin_trade=False`, insufficient balance, session or collar
+checks) as `INVALID_ARGUMENT` with the code in `details` and the text in
+`metadata.message` (§2.1, v1.99) — letting that escape crashed the `trading`
+supervisor instead of taking rules 3, 4 and 23. Duplicate-key `30057` is
+excluded because an order under that key already exists at the broker (§2.1), so
+calling it rejected would settle a potentially filled order with zero lots and
+hide a rule-5 resubmission defect. `from None` is forbidden: it discards the
+traceback that names the real fault. Token redaction already prevents secret
+leakage, and that is what makes preserving the cause safe.
 
 **A quote's timestamp is read directly, never probed for (v1.43).**
 `_quote_time` read `raw.time` and fell back to `raw.timestamp`, a field
@@ -504,6 +517,13 @@ consecutive-failure alert and is retried as though waiting would help.
 - Submits a market order using `key` as the broker-side idempotency key.
 - Raises `OrderRejected` carrying the broker's reason, `BrokerUnavailable`, or
   `BrokerRateLimited`.
+- **Both broker refusal shapes raise `OrderRejected` (`from exc` when from gRPC,
+  v1.99):** a `PostOrderResponse` with `EXECUTION_REPORT_STATUS_REJECTED`
+  (reason from `response.message`), and an `AioRequestError` with
+  `StatusCode.INVALID_ARGUMENT` other than duplicate-key `30057` (reason from
+  redacted `details` and `metadata.message`, `"rejected"` when both are empty;
+  §2.1). `30057` propagates as `AioRequestError`: that key already exists at the
+  broker, and settling it `REJECTED` with zero lots could overwrite a real fill.
 - Must never be called before `db.orders.record_submitting` has persisted `key`.
 
 **`async post_stop_loss(key: str, figi: str, lots: int, stop_price: Decimal) → StopOrderRecord`**
@@ -512,7 +532,14 @@ consecutive-failure alert and is retried as though waiting would help.
   expiration_type=STOP_ORDER_EXPIRATION_TYPE_GOOD_TILL_CANCEL,
   exchange_order_type=EXCHANGE_ORDER_TYPE_MARKET)`, carrying its own idempotency
   key and `confirm_margin_trade=False`.
-- Raises `StopOrderRejected` carrying the broker's reason, or `BrokerUnavailable`.
+- Raises `StopOrderRejected` carrying the broker's reason, `BrokerUnavailable`,
+  or `BrokerRateLimited`.
+- **`PostStopOrderResponse` carries neither a status nor a message field, so a
+  broker refusal arrives as `StatusCode.INVALID_ARGUMENT` (v1.99).** Every
+  `INVALID_ARGUMENT` other than duplicate-key `30057` raises `StopOrderRejected`
+  carrying the redacted reason from `details` and `metadata.message` (`"rejected"`
+  when both are empty, `from exc`); an empty `stop_order_id` also raises
+  `StopOrderRejected("rejected")`. `30057` propagates as `AioRequestError`.
 - Good-till-cancel is required: a day-expiring stop would silently stop
   protecting the position overnight, which is precisely when it is needed.
 
@@ -966,6 +993,26 @@ From `technical-spec.md` §3.2. Each becomes a real test, written FIRST.
   one look reasonable).
 - An order rejection raises `OrderRejected` carrying the broker's reason string
   (proves the reason reaches the owner).
+- **`post_market_order` raising `INVALID_ARGUMENT` (such as `30042` with
+  `Metadata(message='Not enough assets for a margin trade')`) raises
+  `OrderRejected` carrying the broker's code and message, with `__cause__`
+  preserved and the token redacted (v1.99).** Pre-trade refusals under
+  `confirm_margin_trade=False` arrive as gRPC `INVALID_ARGUMENT` rather than
+  `EXECUTION_REPORT_STATUS_REJECTED` (§2.1); proves they take rules 3 and 4
+  rather than crashing the `trading` supervisor under rule 21.
+- **`post_stop_loss` raising `INVALID_ARGUMENT` raises `StopOrderRejected`
+  carrying the broker's code and message, with `__cause__` preserved and the
+  token redacted (v1.99).** `PostStopOrderResponse` has neither a status nor a
+  message field, so this is the only shape a real stop refusal takes; proves
+  rule 23 is reachable against the live broker without leaving a `PLACING` row
+  stranded.
+- **A duplicate-key `INVALID_ARGUMENT` (`30057`) on `post_market_order` or
+  `post_stop_loss` is not translated to `OrderRejected` / `StopOrderRejected` —
+  it propagates as `AioRequestError` with its cause intact (v1.99).** A
+  duplicate key means an order under that key already exists at the broker
+  (§2.1); reporting it as rejected would let the caller settle a potentially
+  filled order as `REJECTED` with zero lots and mask a rule-5 resubmission
+  defect.
 - No exception raised by this module contains the token in its message (proves
   the secret boundary).
 - Prices returned are `Decimal` (proves no float leaks in from the SDK).

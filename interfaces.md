@@ -839,7 +839,11 @@ whose `date` is absent or below the 1971 epoch guard is **omitted** and logged
 at WARNING; the rest of the window is still returned. Empty list when the
 exchange is absent from the response.
 **`async post_market_order(key: str, figi: str, side: Side, lots: int) → OrderRecord`**
-`confirm_margin_trade=False`. Raises `OrderRejected`. `commission` is
+`confirm_margin_trade=False`. Raises `OrderRejected` on both
+`EXECUTION_REPORT_STATUS_REJECTED` and pre-trade `StatusCode.INVALID_ARGUMENT`
+refusals (such as `30042` *"Not enough assets for a margin trade"*, reason from
+redacted `details` and `metadata.message`, `from exc`), except duplicate-key
+`30057`, which propagates as `AioRequestError` (v1.99). `commission` is
 `executed_commission`, or `None` until filled — **and `None` when the broker
 reports it as zero on a fill**, which it does on every fill: a zero there is an
 absence, not a measurement, and writing `Decimal(0)` is what hid it from the
@@ -848,7 +852,10 @@ backfill and left every realised P&L gross (v1.91, #246).
 broker — with `filled_lots` below `lots` and `settled_at` null; `FILLED` means
 `filled_lots == lots` (#10).
 **`async post_stop_loss(key: str, figi: str, lots: int, stop_price: Decimal) → StopOrderRecord`**
-GTC market stop-loss, `confirm_margin_trade=False`.
+GTC market stop-loss, `confirm_margin_trade=False`. Raises `StopOrderRejected`
+(with redacted reason from `details` and `metadata.message`, `from exc`) on
+`StatusCode.INVALID_ARGUMENT` other than duplicate-key `30057` (which propagates
+as `AioRequestError`), or when `stop_order_id` is empty (v1.99).
 **`async cancel_stop_order(stop_order_id: str) → None`**
 Idempotent; already-cancelled/executed is not an error.
 **`async cancel_order(key: str) → None`**
