@@ -78,6 +78,12 @@ _EPOCH_GUARD = datetime(1971, 1, 1, tzinfo=UTC)
 # is a fact about the request, not about the weather (#23).
 _TRANSPORT_STATUSES = frozenset({StatusCode.UNAVAILABLE, StatusCode.DEADLINE_EXCEEDED})
 
+# Duplicate `order_id` (§2.1): an order under this key already exists at the
+# broker. It must never be translated to `OrderRejected` / `StopOrderRejected`,
+# because settling a duplicate-key call as `REJECTED` with zero filled lots
+# could overwrite a real fill and mask a rule-5 resubmission defect (v1.99).
+_DUPLICATE_ORDER_CODE = "30057"
+
 _NANO = Decimal("1000000000")
 
 # Only an executed operation is a fact. The rest are intentions or history.
@@ -303,21 +309,51 @@ def _raise_rate_limited(
     raise BrokerRateLimited(retry_after) from cause
 
 
+def _metadata_message(metadata: Any) -> str:
+    """The broker's human rejection text, from whichever shape `metadata` takes."""
+    if metadata is None:
+        return ""
+    raw: Any = getattr(metadata, "message", None)
+    if raw is None and isinstance(metadata, dict):
+        lowered = {str(key).lower(): value for key, value in metadata.items()}
+        raw = lowered.get("message")
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
+def _is_duplicate_order(details: str) -> bool:
+    return any(
+        part.strip(",:;.()") == _DUPLICATE_ORDER_CODE for part in details.split()
+    )
+
+
+def _rejection_reason(exc: AioRequestError, token: str) -> str:
+    code = _redact((exc.details or "").strip(), token).strip()
+    message = _redact(_metadata_message(exc.metadata), token).strip()
+    if code and message and message not in code:
+        return _redact(f"{code}: {message}", token)
+    return message or code or "rejected"
+
+
 def _translate(
     exc: AioRequestError,
     token: str,
     *,
     method: str,
     not_found: type[Exception] | None,
+    rejected: type[OrderRejected] | type[StopOrderRejected] | None = None,
 ) -> NoReturn:
     """Type the failure by what it is, never by where it was caught (#23).
 
-    Only a transport failure becomes `BrokerUnavailable`. Everything else that
-    is not a rate limit or an expected not-found — `INVALID_ARGUMENT` foremost
-    — propagates as itself, because retry-with-backoff is the right answer for
-    an outage and useless for a malformed request. `from None` is never used:
-    it discards the traceback naming the real fault, and the redaction filter
-    is what makes preserving the cause safe.
+    Only a transport failure becomes `BrokerUnavailable`. On order and stop
+    submission, `INVALID_ARGUMENT` other than duplicate-key `30057` is a
+    pre-trade broker refusal (`30042` under `confirm_margin_trade=False`, §2.1,
+    v1.99) and becomes `rejected`. Everything else that is not a rate limit or
+    an expected not-found propagates as itself, because retry-with-backoff is
+    the right answer for an outage and useless for a malformed request.
+    `from None` is never used: it discards the traceback naming the real fault,
+    and the redaction filter is what makes preserving the cause safe.
     """
     if exc.code is StatusCode.RESOURCE_EXHAUSTED:
         _raise_rate_limited(method, _retry_after(exc.metadata), exc)
@@ -326,6 +362,12 @@ def _translate(
     if exc.code in _TRANSPORT_STATUSES:
         name = getattr(exc.code, "name", str(exc.code))
         _raise_unavailable(method, _redact(f"broker unavailable: {name}", token), exc)
+    if (
+        exc.code is StatusCode.INVALID_ARGUMENT
+        and rejected is not None
+        and not _is_duplicate_order(exc.details or "")
+    ):
+        raise rejected(_rejection_reason(exc, token)) from exc
     raise exc
 
 
@@ -981,7 +1023,11 @@ async def post_market_order(key: str, figi: str, side: Side, lots: int) -> Order
         )
     except AioRequestError as exc:
         _translate(
-            exc, conn.config.tinvest_token, method="post_market_order", not_found=None
+            exc,
+            conn.config.tinvest_token,
+            method="post_market_order",
+            not_found=None,
+            rejected=OrderRejected,
         )
     status = _order_status(response.execution_report_status)
     reason = _redact(getattr(response, "message", "") or "", conn.config.tinvest_token)
@@ -1034,7 +1080,11 @@ async def post_stop_loss(
         )
     except AioRequestError as exc:
         _translate(
-            exc, conn.config.tinvest_token, method="post_stop_loss", not_found=None
+            exc,
+            conn.config.tinvest_token,
+            method="post_stop_loss",
+            not_found=None,
+            rejected=StopOrderRejected,
         )
     stop_id = getattr(response, "stop_order_id", None) or None
     if not stop_id:
